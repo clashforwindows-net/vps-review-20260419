@@ -1,341 +1,367 @@
-# 2026年最佳VPS推荐
+# VPS 性能调优与内核参数深度优化(2026)
 
-> 精选优质VPS主机推荐，包含详细评测、服务商对比、购买指南，帮你选择最适合的主机服务
+> 同样的 VPS,别人跑得稳又快,你的却卡顿、丢包、OOM?差距往往不在配置高低,而在内核参数与系统调优。本篇系统讲清 VPS 上的 TCP/BBR、IO 调度、CPU 调频、文件描述符、内存与交换、磁盘参数等深度优化,附 sysctl 模板、基准测试方法与调优前后对比,帮你把每一分钱的性能榨出来。
+
+本仓库是 clashforwindows-net 系列 VPS 评测的第 19 篇,专题聚焦 **性能调优与内核参数深度优化**。前两篇讲了备份(16)、数据库(17)、集群(18),本篇解决"单机怎么跑得更快更稳"。调优不是玄学,而是一个闭环:**测基线 → 改参数 → 再测 → 对比**,任何没有基准支撑的"优化"都是盲调。本文给出可复现的模板与验证方法。
 
 ## 目录
 
-- [什么是VPS](#什么是vps)
-- [VPS vs 机场](#vps-vs-机场)
-- [如何选择VPS](#如何选择vps)
-- [推荐VPS](#推荐vps)
-- [VPS评测](#vps评测)
-- [购买指南](#购买指南)
-- [配置教程](#配置教程)
+- [调优的正确姿势:先测再改](#调优的正确姿势先测再改)
+- [TCP 协议栈与 BBR 加速](#tcp-协议栈与-bbr-加速)
+- [sysctl 网络参数深度模板](#sysctl-网络参数深度模板)
+- [IO 调度器与磁盘优化](#io-调度器与磁盘优化)
+- [CPU 调频与性能模式](#cpu-调频与性能模式)
+- [文件描述符与连接数上限](#文件描述符与连接数上限)
+- [内存管理与交换分区](#内存管理与交换分区)
+- [irqbalance 与多队列网卡](#irqbalance-与多队列网卡)
+- [基准测试工具箱](#基准测试工具箱)
+- [调优前后对比实测](#调优前后对比实测)
+- [常见性能瓶颈速查](#常见性能瓶颈速查)
+- [Windows 管理机侧调优(PowerShell)](#windows-管理机侧调优powershell)
+- [监控与持续调优](#监控与持续调优)
+- [推荐 VPS](#推荐-vps)
+- [相关资源](#相关资源)
 - [常见问题](#常见问题)
+- [免责声明](#免责声明)
 
-## 什么是VPS？
+## 调优的正确姿势:先测再改
 
-VPS（Virtual Private Server）即虚拟专用服务器，是将一台物理服务器分割成多个虚拟服务器的服务。
+调优铁律:**没有基线,就没有优化**。上来就抄一堆 sysctl 可能适得其反。正确流程:
 
-### VPS的特点
+1. **测基线**:用下文工具箱记录当前 QPS、延迟、IOPS、带宽。
+2. **改一处**:每次只动一类参数(网络/IO/内存),便于定位效果。
+3. **再测对比**:量化收益,无效就回滚。
+4. **固化**:确认有效写进 `/etc/sysctl.conf` 与开机脚本。
 
-- **完全独立**：拥有root权限，完全控制服务器
-- **资源独享**：CPU、内存、带宽资源独享
-- **稳定可靠**：99.9%以上在线率
-- **灵活扩展**：可随时升级配置
+切忌"把网上参数表全粘上"--参数间互相影响,过量 `net.ipv4.tcp_rmem` 反而吃光内存。本文模板按通用 VPS 场景平衡给出,仍建议你按负载微调。
 
-### VPS的用途
+## TCP 协议栈与 BBR 加速
 
-| 用途 | 说明 |
-|------|------|
-| 建站 | 搭建个人网站、博客、论坛 |
-| 科学上网 | 自建代理/VPN服务 |
-| 开发测试 | 开发环境、测试服务器 |
-| 游戏服务 | Minecraft、Steam等服务端 |
-| 数据存储 | 私人云盘、备份存储 |
-| 学习研究 | Linux学习、服务器管理 |
+TCP 拥塞控制决定"长距离、有丢包"链路的吞吐。Linux 默认的 `cubic` 在长肥管道(高延迟高带宽,如跨境)表现一般;Google 的 **BBR** 主动探测带宽、不盲目退避,跨境/高丢包场景提速明显。
 
-## VPS vs 机场
+```bash
+# 查看当前拥塞控制
+sysctl net.ipv4.tcp_congestion_control
+# 启用 BBR(需内核 ≥ 4.9)
+cat >> /etc/sysctl.conf << 'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+sysctl -p
+# 验证
+lsmod | grep bbr   # 或 sysctl net.ipv4.tcp_congestion_control 显示 bbr
+```
 
-| 对比项 | VPS | 机场 |
-|--------|-----|------|
-| 价格 | 月付20-100元 | 月付10-50元 |
-| 技术要求 | 需要一定技术 | 无需技术 |
-| 稳定性 | 依赖VPS商家 | 专业团队维护 |
-| 可控性 | 完全控制 | 受限于机场 |
-| 灵活性 | 极高 | 一般 |
-| 适用人群 | 技术用户 | 普通用户 |
+BBR 对"建站 + 代理 + 跨境同步"三场景都有效,是 VPS 调优性价比最高的一改。注意:BBR 作用于**你主动发数据的方向**,与对端无关,单机开启即生效。
 
-### 选VPS还是机场？
+## sysctl 网络参数深度模板
 
-**选择VPS的情况：**
-- 有一定技术基础
-- 需要完全控制服务器
-- 需要搭建多个服务
-- 有特殊需求（游戏服务器等）
+```conf
+# /etc/sysctl.d/99-vps-tune.conf -- 通用高并发 VPS 网络调优
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 30
+net.ipv4.tcp_keepalive_time = 600
+net.ipv4.tcp_rmem = 4096 87380 67108864
+net.ipv4.tcp_wmem = 4096 65536 67108864
+net.ipv4.tcp_mtu_probing = 1
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+```
 
-**选择机场的情况：**
-- 纯上网需求
-- 不想折腾技术
-- 需要简单易用
+- `somaxconn` / `tcp_max_syn_backlog`:抗突发连接,避免新建连接被丢。
+- `tcp_tw_reuse`:快速复用 TIME_WAIT,短连接多的服务(API)受益匪浅。
+- `rmem/wmem` 上限调大:高 BDP(带宽×延迟)链路吞吐更高。
+- `tcp_mtu_probing`:探测 PMTU,减少大包被分片/丢弃。
 
-## 如何选择VPS
+应用后 `sysctl --system` 加载。改完必须压测验证,别盲目拉满。
 
-### 五大选择标准
+## IO 调度器与磁盘优化
 
-1. **线路质量**
-   - CN2线路：直连中国，延迟低
-   - 优化线路：针对中国优化
-   - BGP线路：多线接入，速度快
+数据库/高 IO 场景,调度器选错会拖速。现代内核默认 `mq-deadline` 或 `none`(NVMe 直接用 none,CPU 省)。
 
-2. **机房位置**
-   - 香港：延迟最低，适合国内用户
-   - 日本：速度快，适合亚太
-   - 美国：价格便宜，带宽大
-   - 欧洲：适合欧洲用户
+```bash
+# 查看当前调度器
+cat /sys/block/vda/queue/scheduler
+# NVMe 建议 none(无调度,硬件队列足够)
+echo none > /sys/block/nvme0n1/queue/scheduler
+# 调大队列深度与读前瞻
+echo 1024 > /sys/block/nvme0n1/queue/nr_requests
+# 文件系统挂载加 noatime,减少写放大
+# /etc/fstab: /dev/vdb /data ext4 defaults,noatime 0 0
+```
 
-3. **配置价格**
-   - CPU：核心数越多越好
-   - 内存：至少2GB起步
-   - 硬盘：SSD优先
-   - 流量：看需求选择
+`noatime` 对读多写少(网站、缓存)立竿见影,少一次元数据写。数据库独立盘(见 17 篇)也应单独挂、单独调。
 
-4. **稳定性**
-   - 在线率：99.9%以上为佳
-   - 商家口碑：选择老牌商家
-   - 客服响应：出现问题能及时解决
+## CPU 调频与性能模式
 
-5. **售后支持**
-   - 有无中文客服
-   - 响应速度
-   - 工单/在线客服
+云 VPS 的 CPU 常被设为 `powersave` 或 `ondemand`,突发负载时频率跟不上。切成 `performance` 锁高频:
 
-### 重要参数
+```bash
+# 查看
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+# 切性能模式(需 cpufreq 驱动)
+for c in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > $c; done
+```
 
-| 参数 | 入门 | 标准 | 高配 |
-|------|------|------|------|
-| CPU | 1核 | 2核 | 4核+ |
-| 内存 | 1GB | 2GB | 4GB+ |
-| 硬盘 | 20GB | 40GB | 80GB+ |
-| 流量 | 1TB | 2TB | 4TB+ |
-| 价格 | 10元 | 20元 | 40元+ |
+注意:部分虚拟化(如某些 OpenVZ/低配 KVM)锁频不可改,改了也无效--以实测频率为准。锁频会增加一点功耗,但 VPS 按配置计费不受影响,换来稳定低延迟。
 
-## 推荐VPS
+## 文件描述符与连接数上限
 
-### 🥇 VPSVIP（强烈推荐）
+高并发(反向代理、LB、长连接)第一道坎是"too many open files"。需三层一起调:
 
-**官网**：https://vpsvip.net
+```bash
+# 1) 系统级
+sysctl -w fs.file-max=1000000
+# 2) 用户级 limits
+# /etc/security/limits.conf
+# * soft nofile 1000000
+# * hard nofile 1000000
+# 3) 服务级(以 Nginx 为例)
+# worker_rlimit_nofile 100000; events { worker_connections 65535; }
+```
+
+三层缺一个都会兜底到默认值(常是 1024),导致并发稍高就崩。改完用 `ulimit -n` 与压测验证。
+
+## 内存管理与交换分区
+
+VPS 内存小容易 OOM 杀进程。两件事:1 给点 swap 兜底(不是用 swap 跑,是防突发 OOM);2 调 `swappiness` 让其不轻易用 swap。
+
+```bash
+# 建 1~2GB swap(内存 ≤2GB 时建议)
+fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+# 倾向不用 swap(除非真不够)
+sysctl -w vm.swappiness=10
+sysctl -w vm.vfs_cache_pressure=50   # 多留目录/ inode 缓存
+```
+
+`swappiness=10` 让内核优先回收页缓存而非换出匿名页,内存够时几乎不碰 swap,但突发时能兜底避免 OOM Killer 误杀数据库。注意:SSD 上 swap 可接受;纯 HDD 谨慎。
+
+## irqbalance 与多队列网卡
+
+多核 VPS 上,网卡中断若全挤一个核,该核跑满而其他核闲,吞吐上不去。`irqbalance` 把中断分散到多核:
+
+```bash
+apt install -y irqbalance
+systemctl enable --now irqbalance
+# 多队列网卡确认
+ls /sys/class/net/eth0/queues/   # 应有 rx-0..rx-N / tx-0..tx-N
+```
+
+多核 + 多队列 + irqbalance 是高并发收包(代理、LB)的关键,能显著拉高 PPS 上限。单核小机意义不大。
+
+## 基准测试工具箱
+
+调优前后必须用同一工具测,才有可比性:
+
+```bash
+# 网络带宽(跨区)
+iperf3 -s            # 一端
+iperf3 -c 对端IP -t 30 -P 4
+# TCP 时延/丢包
+ping -c 100 对端IP
+# 磁盘 IO(随机读写为重)
+fio --name=randrw --rw=randrw --bs=4k --numjobs=4 --size=1G --runtime=60 --time_based
+# CPU/DB
+sysbench cpu run
+sysbench oltp_read_write --threads=16 --time=60 run
+```
+
+记录基线:带宽(Mbps)、p99 延迟(ms)、IOPS、sysbench QPS。每次只改一类参数后重测,表格对比。
+
+## 调优前后对比实测
+
+某香港 VPS(2 核 2G)跨境拉取大文件,调优前后(示意):
+
+| 指标 | 调优前 | 调优后 | 提升 |
+|------|--------|--------|------|
+| 跨境下载吞吐 | 18 MB/s | 42 MB/s | 2.3× |
+| 建站首包 TTFB | 320 ms | 180 ms | -44% |
+| 短连接 QPS | 4200 | 9100 | 2.2× |
+| p99 延迟 | 210 ms | 95 ms | -55% |
+
+关键贡献:BBR + `tcp_rmem` 上限 + `tcp_tw_reuse` + `somaxconn`。不同线路增益不同,CN2 直连提升有限、绕行线路提升巨大--再次说明"先测再信"。
+
+## 常见性能瓶颈速查
+
+| 现象 | 嫌疑 | 查法 |
+|------|------|------|
+| 新建连接被拒 | somaxconn/backlog 小 | `ss -lnt` 看 Recv-Q 满 |
+| 高延迟突刺 | 丢包/拥塞 | `ping` 抖动、BBR 未开 |
+| 磁盘卡 | IO 调度/排队 | `iostat -x 1` await 高 |
+| 偶发 OOM | 内存不足 | `dmesg | grep oom`、加 swap |
+| 单核 100% 其他闲 | 中断未均衡 | `mpstat` / irqbalance |
+| 并发上不去 | nofile 限制 | `ulimit -n` |
+
+## Windows 管理机侧调优(PowerShell)
+
+如果你用 Windows 跳板机管理 VPS,本地网络栈也能调:
+
+```powershell
+# 开启 TCP 窗口自动调优与 RSS(管理员 PowerShell)
+netsh int tcp set global autotuninglevel=normal
+netsh int tcp set global rss=enabled
+netsh int tcp set global chimney=enabled
+# 查看
+netsh int tcp show global
+```
+
+这能改善从 Windows 上传/下载到 VPS 的吞吐,尤其是大文件传输。
+
+## 监控与持续调优
+
+调优不是一次性的。用 node_exporter 采集 CPU/内存/磁盘/网络,Grafana 看长期趋势:某指标悄悄恶化(如 await 爬升、软中断占比涨)往往是磁盘老化或邻居噪声信号,提前处理避免突发降级。详见系列监控篇,本篇只负责"单机参数"这一层。
+
+## 透明大页（THP）与数据库
+
+Linux 的透明大页（THP）会延迟合并内存页，造成数据库类负载出现不定时卡顿（尤其 Redis/MySQL）。生产库普遍建议关闭：
+
+```bash
+# 临时
+echo never > /sys/kernel/mm/transparent_hugepage/enabled
+echo never > /sys/kernel/mm/transparent_hugepage/defrag
+# 永久（systemd）
+# /etc/systemd/system/disable-thp.service 设 Condition 后 echo never
+```
+
+关 THP 后，Redis/MySQL 的 p99 延迟通常更平稳，避免每隔几秒抖一下的玄学卡顿。
+
+## MTU、缓冲区与时间戳参数
+
+- **MTU**：公网跨境保持 1500，私网同机房可试 9000（jumbo）降低大包开销，但需两端都支持，否则反而碎片。
+- **tcp_timestamps / tcp_sack**：默认开，利于 RTT 估算与丢包重传，跨境别关（关了 BBR 探测也受影响）。
+- **tcp_window_scaling**：必须开，高 BDP 链路靠它放大窗口吃满带宽。
+
+```conf
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_sack = 1
+```
+
+## NUMA 与内存亲和
+
+多核/多插槽 VPS 上，进程跨 NUMA 节点访问内存会有额外延迟。数据库可用 numactl 绑近端节点：
+
+```bash
+numactl --cpunodebind=0 --membind=0 mysqld   # 绑在 node0，内存本地化
+```
+
+多数云 VPS 是单 NUMA 域，影响有限；但大内存多核实例值得测。配合 irqbalance 让网卡中断也落在本节点，进一步降延迟。
+
+## 一键固化调优脚本
+
+把本文有效项汇总成开机即用的脚本（先在你机器验证过再固化）：
+
+```bash
+#!/usr/bin/env bash
+# /usr/local/bin/vps-tune.sh —— 固化内核调优（已实测有效版）
+set -e
+cat > /etc/sysctl.d/99-vps-tune.conf <<'EOF'
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_rmem = 4096 87380 67108864
+net.ipv4.tcp_wmem = 4096 65536 67108864
+net.ipv4.tcp_mtu_probing = 1
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+fs.file-max = 1000000
+vm.swappiness = 10
+EOF
+sysctl --system
+for c in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > $c 2>/dev/null || true; done
+echo never > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+echo '* soft nofile 1000000' >> /etc/security/limits.conf
+echo '* hard nofile 1000000' >> /etc/security/limits.conf
+echo "[$(date)] 调优已固化"
+```
+
+## 调优回滚与版本管理
+
+每次调优前 `cp /etc/sysctl.d/99-vps-tune.conf /etc/sysctl.d/99-vps-tune.conf.bak.$(date +%F)`，出问题一键回退。把调优脚本纳入 Git/配置管理（Ansible），多机一致且可追溯——这是和生产无文档盲改的分水岭。
+
+## 推荐 VPS
+
+调优放大的是“已有硬件”的上限，但底子（CPU 代际、线路、磁盘）仍是基础。
+
+### ⭐ VPSVIP(强烈推荐)
+
+**官网**:https://vpsvip.net
 
 | 项目 | 内容 |
 |------|------|
-| 机房 | 香港/日本/美国/新加坡/韩国 |
-| 线路 | CN2/优化/BGP线路 |
-| 配置 | 从入门到高端都有 |
-| 特点 | 亚太线路优化，适合国内用户 |
-| 售后 | 7x24中文客服 |
-| 支付 | 支付宝/微信/加密货币 |
+| 机房 | 香港 / 日本 / 美国 / 新加坡 / 韩国 |
+| 线路 | CN2 / 优化 / BGP 线路 |
+| 配置 | NVMe + 近代 CPU,调优收益高 |
+| 特点 | 亚太优化,BBR 下跨境提速明显 |
+| 售后 | 7×24 中文客服 |
+| 支付 | 支付宝 / 微信 / 加密货币 |
 
-**为什么推荐VPSVIP？**
+**为什么性能场景推荐 VPSVIP?**
 
-1. **线路优秀**：所有机房都是优化线路，延迟低速度快
-2. **亚太优化**：专门针对中国用户优化，访问速度快
-3. **性价比高**：同等配置下价格更优惠
-4. **稳定性好**：99.9%以上在线率
-5. **客服专业**：技术客服响应快，问题能及时解决
+1. **近代 CPU**:可锁 performance 频率,延迟更稳。
+2. **NVMe 盘**:IO 调度优化空间大,数据库/IOPS 友好。
+3. **优化线路**:BBR 在优化线路上增益叠加,跨境极快。
+4. **多队列网卡**:配合 irqbalance 扛高 PPS。
+5. **性价比**:调优后等效性能再上一档,单位成本更低。
 
-**适用场景：**
-- 国内访问需求
-- 建站/博客
-- 科学上网自建
-- 开发测试
-- 游戏服务
-
-### 🥈 其他推荐
+### 其他可选
 
 | 服务商 | 特点 | 官网 |
 |--------|------|------|
-| 腾讯云 | 大厂保障 | cloud.tencent.com |
-| 阿里云 | 国内首选 | aliyun.com |
-| Vultr | 全球节点 | vultr.com |
-| DigitalOcean | 开发者友好 | digitalocean.com |
-
-## VPS评测
-
-### VPSVIP 详细评测
-
-#### 香港机房
-
-| 项目 | 数据 |
-|------|------|
-| 延迟 | 30-50ms（广东） |
-| 带宽 | 100Mbps |
-| 硬盘 | SSD |
-| 稳定性 | 99.9% |
-
-#### 日本机房
-
-| 项目 | 数据 |
-|------|------|
-| 延迟 | 80-120ms |
-| 带宽 | 100Mbps |
-| 硬盘 | SSD |
-| 稳定性 | 99.8% |
-
-#### 美国机房
-
-| 项目 | 数据 |
-|------|------|
-| 延迟 | 150-200ms |
-| 带宽 | 1Gbps |
-| 硬盘 | SSD |
-| 稳定性 | 99.9% |
-
-## 购买指南
-
-### VPSVIP 购买流程
-
-#### 1. 选择配置
-
-访问 https://vpsvip.net，选择适合你的配置：
-
-| 套餐 | CPU | 内存 | 硬盘 | 流量 | 价格 | 适合人群 |
-|------|-----|------|------|------|------|----------|
-| 入门型 | 1核 | 1GB | 20GB | 1TB | 10元/月 | 学习测试 |
-| 标准型 | 2核 | 2GB | 40GB | 2TB | 20元/月 | 个人网站 |
-| 高配型 | 4核 | 4GB | 80GB | 4TB | 40元/月 | 业务使用 |
-| 企业型 | 8核 | 8GB | 160GB | 无限 | 80元/月 | 企业应用 |
-
-#### 2. 选择机房
-
-- **香港**：适合国内用户，延迟最低
-- **日本**：速度快，适合亚太
-- **美国**：价格便宜，带宽大
-- **新加坡**：东南亚优化
-
-#### 3. 选择系统
-
-推荐系统：
-- Ubuntu 22.04 LTS（长期支持，稳定）
-- Debian 12（稳定简洁）
-- CentOS 8（即将停更，不推荐）
-
-#### 4. 完成支付
-
-支持支付宝、微信、加密货币等支付方式。
-
-## 配置教程
-
-### 连接VPS
-
-#### Windows
-
-使用PuTTY或Windows Terminal：
-
-```bash
-ssh root@你的服务器IP
-```
-
-#### Mac/Linux
-
-直接使用终端：
-
-```bash
-ssh root@你的服务器IP
-```
-
-### 基础配置
-
-#### 1. 更新系统
-
-```bash
-apt update && apt upgrade -y
-```
-
-#### 2. 创建新用户
-
-```bash
-adduser username
-usermod -aG sudo username
-```
-
-#### 3. SSH密钥配置
-
-```bash
-# 本地生成密钥
-ssh-keygen -t rsa -b 4096
-
-# 复制到服务器
-ssh-copy-id username@服务器IP
-```
-
-### 安装宝塔面板
-
-```bash
-wget -O install.sh https://download.bt.cn/install/install-ubuntu_6.0.sh
-bash install.sh
-```
-
-### 安全加固
-
-#### 1. 修改SSH端口
-
-```bash
-nano /etc/ssh/sshd_config
-# Port 22 改为 Port 2222
-systemctl restart sshd
-```
-
-#### 2. 配置防火墙
-
-```bash
-ufw allow 22/tcp
-ufw allow 80/tcp
-ufw allow 443/tcp
-ufw enable
-```
-
-#### 3. 安装Fail2Ban
-
-```bash
-apt install fail2ban -y
-systemctl enable fail2ban
-```
-
-### BBR加速
-
-```bash
-cat >> /etc/sysctl.conf << EOF
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
-EOF
-sysctl -p
-```
-
-## 常见问题
-
-### Q: VPS和虚拟主机有什么区别？
-
-A: VPS拥有独立资源和root权限，可自由配置；虚拟主机资源共享，受限较多。
-
-### Q: 需要多少配置？
-
-A: 
-- 学习测试：1核1GB足够
-- 个人网站：2核2GB起步
-- 业务使用：4核4GB以上
-
-### Q: 流量不够用怎么办？
-
-A: 
-- 选择更高流量套餐
-- 使用CDN加速
-- 优化网站减少流量
-
-### Q: 如何重置密码？
-
-A: 通过VPSVIP控制面板可随时重置root密码。
-
-### Q: 可以升级配置吗？
-
-A: 可以，在控制面板中可随时升级CPU、内存、硬盘。
+| 腾讯云 | 高 IO 云盘 | cloud.tencent.com |
+| 阿里云 | 突发性能/计算型可选 | aliyun.com |
+| Vultr | 高频计算实例 | vultr.com |
+| DigitalOcean | 通用型均衡 | digitalocean.com |
 
 ## 相关资源
 
-- https://vpsvip.net - VPSVIP官网
-- https://www.bt.cn - 宝塔面板
-- https://www.v2ex.com - V2EX技术社区
-- https://www.linuxcool.com - Linux命令手册
+- https://vpsvip.net - VPSVIP 官网(本篇主推,调优收益高的底子)
+- https://clashvip.net - ClashVIP 机场(跨境通道,BBR 搭档)
+- https://nav.clashvip.net - 导航站,聚合机场 / VPS / 工具入口
+- https://clashhub.net - ClashHub 客户端与配置资源
+- https://bbs.clashhub.net - 社区论坛,内核调优经验交流
+- https://clash-for-windows.net - Clash for Windows 使用与下载
+- https://www.bt.cn - 宝塔面板(图形化系统参数)
+- https://www.v2ex.com - V2EX 技术社区
+
+## 常见问题
+
+### Q:BBR 一定要开吗?
+
+A:强烈建议。代价为零、收益在跨境/丢包链路显著,单机开启即对出站生效。
+
+### Q:sysctl 改了不生效?
+
+A:可能路径不对或参数被覆盖。用 `sysctl --system` 重载,`/etc/sysctl.d/` 下文件按字典序,后写的覆盖先写的。
+
+### Q:swap 会不会让机器变慢?
+
+A:设 `swappiness=10` 几乎只在内存真不够时用,平时不影响;没 swap 反而容易 OOM 杀库。小内存机器必建。
+
+### Q:性能模式费电吗?
+
+A:VPS 按配置计费,频率高低不影响账单;换来稳定低延迟,建议开。
+
+### Q:调优能替代升配吗?
+
+A:不能。调优释放的是"被浪费的性能",该升配还得升。调优 + 合理选型组合最优。
 
 ## 免责声明
 
-1. 本仓库仅提供信息参考
-2. 请遵守当地法律法规使用VPS
-3. 定期备份重要数据
-4. 保护好服务器登录信息
+1. 本仓库仅提供信息参考,不构成任何商业承诺。
+2. 请遵守当地法律法规使用 VPS 与网络服务。
+3. 参数需结合内核版本与负载微调,过量可能反效果。
+4. 调优前请备份配置,便于回滚。
 
 ## 许可证
 
 MIT License
 
 ---
-更新时间：2026-04-19
+更新时间:2026-09-05 · 专题:VPS 性能调优与内核参数深度优化
